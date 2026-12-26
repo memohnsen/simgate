@@ -4,7 +4,7 @@
  *
  * - Slot 1 (`simulator.lock`, Metro on 8081): any session. Android and web take only this
  *   slot, so Android stays one at a time.
- * - Slot 2 (`simulator-2.lock`, Metro on 8082): a second iOS session, beside a slot-1 holder
+ * - Further slots (Metro on 8082 and up): iOS when capacity permits, beside a slot-1 holder
  *   that records its device (`slots.ts`).
  * - An iOS session claims one simulator, preferring one that already holds a current build
  *   of `--bundle-id` (`planSessionDevice`, `builds.ts`), and boots it. Off macOS there are
@@ -35,7 +35,7 @@ import {
   type SimulatorListing,
 } from './devices'
 import { SIGNAL_EXIT_CODES, createLockOwner, killSurvivors, processTree, runLocked, signalProcesses, type LockOwner } from './lock'
-import { claimedDevices, describeSlots, simulatorSlots, worktreeSession, type ChooseDevice } from './slots'
+import { claimedDevices, describeSlots, slotNumbers, simulatorSlots, worktreeSession, type ChooseDevice } from './slots'
 
 export type Env = Record<string, string | undefined>
 
@@ -153,7 +153,7 @@ export const applySessionEnvironment = (env: Env, session: { slot: number; port:
 export const sessionFor = (basePath: string, worktree: string, nowMs = Date.now()): LockOwner | string => {
   const session = worktreeSession(basePath, worktree)
   if (session !== undefined) return session
-  const holders = describeSlots(basePath, [1, 2], nowMs)
+  const holders = describeSlots(basePath, slotNumbers(basePath), nowMs)
   const state = holders === '' ? 'no session is running' : `the simulators are held by ${holders}`
   return `This runs inside this worktree's simulator session, but ${state}. Start one with simgate run first.`
 }

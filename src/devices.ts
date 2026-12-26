@@ -1,7 +1,6 @@
 /**
  * Which simulators and emulators a session booted, which simulator a session claims, and
- * how its command is pointed at it, so a machine shared by several agents keeps at most two
- * booted iPhones and two booted iPads (one per iOS slot), and nothing a session booted
+ * how its command targets the device. Nothing a session booted
  * outlives it.
  *
  * The parsers and planners are pure; the functions at the bottom shell out to `xcrun
@@ -250,9 +249,6 @@ const resolveRequest = (
   return { message: `No simulator named "${name}" exists here (see xcrun simctl list devices). Add it in Device Hub; simgate never creates one.` }
 }
 
-/** Booted devices of one family a session may leave running: one per iOS session slot. */
-export const MAX_BOOTED_PER_FAMILY = 2
-
 export type DeviceChoice =
   | {
       kind: 'device'
@@ -273,12 +269,9 @@ export type DeviceChoice =
  * the family. Devices another live session claimed are skipped. Among the rest, in order:
  *
  * 1. a booted device with a current build (nothing to boot or build);
- * 2. a shut-down device with a current build, while fewer than two of its family are booted;
- * 3. any other booted device (no boot, but a build);
- * 4. any other shut-down device, under the same cap;
- *
- * each tier taking its most recently used device. The cap keeps a third iPhone from booting
- * beside two; a named request may pass it, since the caller asked for that device.
+ * 2. a shut-down device with a current build;
+ * 3. any other booted device;
+ * 4. any remaining device.
  */
 export const planSessionDevice = (
   request: string | undefined,
@@ -295,15 +288,10 @@ export const planSessionDevice = (
   const bootedIds = new Set(listing.booted.map((simulator) => simulator.udid))
   const isBooted = (simulator: Simulator) => bootedIds.has(simulator.udid)
   const isCurrent = (simulator: Simulator) => currentBuilds.has(simulator.udid)
-  const mayBoot = (simulator: Simulator) =>
-    request !== undefined ||
-    listing.booted.filter((booted) => booted.family === simulator.family).length < MAX_BOOTED_PER_FAMILY
   const tiers: ((simulator: Simulator) => boolean)[] = [
     (simulator) => isBooted(simulator) && isCurrent(simulator),
-    (simulator) => !isBooted(simulator) && isCurrent(simulator) && mayBoot(simulator),
+    (simulator) => !isBooted(simulator) && isCurrent(simulator),
     isBooted,
-    (simulator) => !isBooted(simulator) && mayBoot(simulator),
-    // Only when every booted device of the family is someone else's: boot past the cap.
     () => true,
   ]
   for (const tier of tiers) {

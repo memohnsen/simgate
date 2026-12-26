@@ -26,7 +26,7 @@ Usage:
 
 run options:
   --platform ios|android|web  What the session drives (default ios). Android and web take
-                              slot 1 only; iOS may take slot 2 beside another session.
+                              slot 1 only; iOS adds slots as CPU, memory and devices permit.
   --no-metro                  The command drives a simulator without Metro: no port check.
   --device <name or UDID>     The simulator to claim (also SIMGATE_DEVICE, or the command's
                               own --device): only one of the three kept in Device Hub,
