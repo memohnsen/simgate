@@ -1,24 +1,5 @@
-/**
- * The slots and device claims `simgate run` takes before it runs a command. A machine runs at most two simulator sessions at once, each on its own device:
- *
- * - Slot 1 is the original lock, `simulator.lock`, with Metro on 8081. Every kind of session
- *   can hold it: iOS, Android, web, and MeetCal's.
- * - Slot 2, `simulator-2.lock`, with Metro on 8082, is for a second iOS session only. A
- *   session tries it only while slot 1 is held by a session that records its slot and
- *   device (`simulatorSession` in the owner file). A holder that does not (a checkout that
- *   predates simgate and still runs its own lock script) may be driving any simulator, so
- *   nobody runs beside it.
- * - An iOS session also claims its simulator, `simulator-device-<UDID>.lock`, so two
- *   sessions never drive one device. When every device it may use is claimed, it gives its
- *   slot back and keeps waiting.
- *
- * Android stays one at a time because it only ever takes slot 1. A slot-2 iOS session never
- * competes for slot 1, so Android waits on exactly what it waited on before: the slot-1
- * holder, and whoever wins the race when that slot frees.
- *
- * Every lock uses `lock.ts`'s mechanics: atomic rename, owner liveness, stale reclaim.
- */
-import { mkdirSync, readdirSync } from 'node:fs'
+/** Slot one preserves the original Metro protocol. Extra slots are for device-aware iOS sessions. */
+import { mkdirSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 import {
@@ -38,7 +19,8 @@ import {
 } from './lock'
 import { isSimulatorUdid, type DeviceChoice, type Simulator } from './devices'
 
-export const SLOT_COUNT = 2
+import { capacityDelay, sampleCapacity, type Capacity } from './capacity'
+
 const POLL_INTERVAL_MS = 2_000
 const REPORT_INTERVAL_MS = 30_000
 /** Polls that must find the same unreadable lock before it is treated as corrupt. */
@@ -48,7 +30,25 @@ const CLAIM_ATTEMPTS = 3
 
 const stem = (basePath: string) => basePath.replace(/\.lock$/, '')
 
-/** Slot 1 is the base path MeetCal and older checkouts use; slot 2 sits beside it. */
+export const slotNumbers = (basePath: string) => {
+  const prefix = basename(stem(basePath)) + '-'
+  const slots = new Set<number>()
+  try {
+    for (const name of readdirSync(dirname(basePath))) {
+      if (name === basename(basePath)) slots.add(1)
+      if (!name.startsWith(prefix)) continue
+      const n = Number(name.slice(prefix.length).match(/^([1-9]\d*)\.lock$/)?.[1])
+      if (Number.isSafeInteger(n) && n > 1 && n <= 65535) slots.add(n)
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  let next = 1
+  while (slots.has(next)) next++
+  slots.add(next)
+  return [...slots].sort((a, b) => a - b)
+}
+
 export const slotLockPath = (basePath: string, slot: number) => (slot === 1 ? basePath : `${stem(basePath)}-${slot}.lock`)
 
 /** Each slot's Metro port: the base port (8081) for slot 1, the next one up for slot 2. */
@@ -98,7 +98,7 @@ export const maySecondSlot = (wantsDevice: boolean, slotOneHolder: LockOwner | u
 
 /** The live session this worktree runs, in any slot. */
 export const worktreeSession = (basePath: string, worktree: string, isAlive: IsAlive = isProcessAlive) => {
-  for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
+  for (const slot of slotNumbers(basePath)) {
     const owner = liveOwner(slotLockPath(basePath, slot), isAlive)
     if (owner?.worktree === worktree) return owner
   }
@@ -125,6 +125,8 @@ type SlotOptions = {
   label: string
   /** Plans the simulator an iOS session claims; absent for Android, web, and machines without simctl. */
   chooseDevice?: ChooseDevice
+  capacity?: () => Capacity | undefined
+  settleMs?: number
   pollIntervalMs?: number
   reportIntervalMs?: number
   report?: (message: string) => void
@@ -144,6 +146,8 @@ export const simulatorSlots =
     basePort,
     label,
     chooseDevice,
+    capacity = sampleCapacity,
+    settleMs = 12_000,
     pollIntervalMs = POLL_INTERVAL_MS,
     reportIntervalMs = REPORT_INTERVAL_MS,
     report = (message) => console.error(message),
@@ -152,7 +156,9 @@ export const simulatorSlots =
   }: SlotOptions): AcquireLocks =>
   async (owner) => {
     mkdirSync(dirname(basePath), { recursive: true })
-    for (let slot = 1; slot <= SLOT_COUNT; slot += 1) sweepLeftovers(slotLockPath(basePath, slot))
+    for (const slot of slotNumbers(basePath)) sweepLeftovers(slotLockPath(basePath, slot))
+    const admission = stem(basePath) + '-admission.lock'
+    sweepLeftovers(admission)
     const unreadable = new Map<string, number>()
 
     /** One attempt at `path`, reclaiming it first when its owner is gone or it stays unreadable. */
@@ -174,14 +180,14 @@ export const simulatorSlots =
       for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt += 1) {
         const choice = await choose(claimedDevices(basePath, owner.token, isAlive))
         if (choice.kind === 'unknown') throw new Error(choice.message)
-        if (choice.kind === 'claimed') return { reason: claimedReason(choice.devices) }
+        if (choice.kind === 'claimed') return { reason: 'every matching simulator is in use: ' + claimedReason(choice.devices) }
         const path = deviceLockPath(basePath, choice.device.udid)
         sweepLeftovers(path)
         owner.simulatorSession = { ...session, udid: choice.device.udid, deviceName: choice.device.name }
         if (take(path) === 'taken') return path
         owner.simulatorSession = session
       }
-      return { reason: 'a free simulator' }
+      return { reason: 'every matching simulator is in use: a free simulator' }
     }
 
     /** Takes `slot` and, for an iOS session, a device: the held paths, a waiting reason, or undefined when the slot is busy. */
@@ -192,7 +198,8 @@ export const simulatorSlots =
       if (take(slotPath) !== 'taken') return undefined
       // The same-worktree check before acquiring is not atomic with it: two runs started
       // together from one worktree could take a slot each. The one that sees the other yields.
-      const other = liveOwner(slotLockPath(basePath, SLOT_COUNT + 1 - slot), isAlive)
+      const other = slotNumbers(basePath).filter((n) => n !== slot)
+        .map((n) => liveOwner(slotLockPath(basePath, n), isAlive)).find((held) => held?.worktree === owner.worktree)
       if (other !== undefined && other.worktree === owner.worktree) {
         releaseLock(slotPath, owner)
         throw new LockHeldByWorktreeError(other)
@@ -207,7 +214,13 @@ export const simulatorSlots =
       }
       if (typeof claim === 'string') {
         // The slot's owner file was written before the claim; record the device in it too.
-        writeLockOwner(slotPath, owner)
+        try {
+          writeLockOwner(slotPath, owner)
+        } catch (error) {
+          releaseLock(claim, owner)
+          releaseLock(slotPath, owner)
+          throw error
+        }
         return [slotPath, claim]
       }
       releaseLock(slotPath, owner)
@@ -223,13 +236,33 @@ export const simulatorSlots =
       // holding slot 1, which Android needs. The plan is redone under the slot to claim.
       const preplan = chooseDevice === undefined ? undefined : await chooseDevice(claimedDevices(basePath, owner.token, isAlive))
       if (preplan?.kind === 'unknown') throw new Error(preplan.message)
-      const slots = [1]
-      let result: string[] | { reason: string } | undefined =
-        preplan?.kind === 'claimed' ? { reason: claimedReason(preplan.devices) } : await takeSlot(1)
-      // Read after the attempt, so a holder that took slot 1 meanwhile is the one judged.
-      if (result === undefined && maySecondSlot(chooseDevice !== undefined, liveOwner(slotLockPath(basePath, 1), isAlive))) {
-        slots.push(2)
-        result = await takeSlot(2)
+      const slots = slotNumbers(basePath)
+      let result: string[] | { reason: string } | undefined
+      if (preplan?.kind === 'claimed') {
+        result = { reason: 'every matching simulator is in use: ' + claimedReason(preplan.devices) }
+      } else if (!preplan) {
+        result = await takeSlot(1)
+      } else if (take(admission) === 'taken') {
+        try {
+          const current = slotNumbers(basePath)
+          const active = current.map((n) => slotLockPath(basePath, n)).filter((path) => liveOwner(path, isAlive))
+          const delay = capacityDelay(capacity(), preplan.boot, active.length > 0)
+          const settling = active.some((path) => {
+            const born = statSync(path, { throwIfNoEntry: false })?.birthtimeMs
+            return settleMs > 0 && born !== undefined && Date.now() - born < settleMs
+          })
+          if (delay || settling) {
+            result = { reason: delay ?? 'a recently admitted session to settle' }
+          } else {
+            for (const slot of current) {
+              if (slotPort(basePort, slot) > 65535) break
+              result = await takeSlot(slot)
+              if (result || !maySecondSlot(true, liveOwner(basePath, isAlive))) break
+            }
+          }
+        } finally {
+          releaseLock(admission, owner)
+        }
       }
       if (Array.isArray(result)) return result
       const waitingFor = result?.reason
@@ -241,7 +274,7 @@ export const simulatorSlots =
         report(
           waitingFor === undefined
             ? `Waiting for ${label} in ${holders}`
-            : `Waiting for ${label}: every matching simulator is in use: ${waitingFor}`,
+            : `Waiting for ${label}: ${waitingFor}`,
         )
         lastReportMs = nowMs
       }

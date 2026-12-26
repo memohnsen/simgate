@@ -2,7 +2,7 @@
 
 One gate per machine for iOS simulators, Android emulators and Metro ports. Every
 repository (Atlas, MeetCal, t3code) and every agent worktree on a machine goes through it,
-so agents take turns instead of loading builds over each other, and two iOS agents can work
+so agents take turns instead of loading builds over each other, and multiple iOS agents can work
 at once on separate simulators.
 
 ```sh
@@ -15,12 +15,12 @@ simgate status
 
 ## Rules
 
-- **Two sessions per machine, each on its own device.** Slot 1 (Metro on 8081) takes any
-  session; slot 2 (Metro on 8082) takes a second iOS session. A third session waits, printing
-  who holds each slot and when their leases end, and starts by itself when one frees.
-- **iOS: at most two, on distinct simulators.** An iOS session claims one simulator for its
-  whole run. No two live sessions ever hold the same device. At most two iPhones (and two
-  iPads) stay booted: a session reuses a booted device before it boots another.
+- **iOS admission follows live capacity.** Slot 1 keeps Metro on 8081. Additional
+  iOS sessions claim distinct kept devices and consecutive ports starting at 8082.
+  Each admission checks macOS memory pressure, free plus inactive memory (3 GiB
+  to boot, 1.5 GiB to reuse) and one-minute load (below twice the CPU count).
+  Starts are serialized with 12 seconds to settle. Missing readings allow a lone
+  session. Pressure delays new sessions without disturbing active owners.
 - **Android: one at a time.** Android and web sessions take slot 1 only, so they never run
   beside each other. A second iOS session in slot 2 never competes for slot 1, so Android
   waits on exactly what it always waited on: the slot-1 holder.
@@ -63,11 +63,11 @@ the three, rather than fall back to some other iPhone. Of the matching kept simu
 other live session holds, it takes the first tier that has one, most recently used first:
 
 1. a booted simulator with a **current build**: nothing to boot, nothing to build;
-2. a shut-down simulator with a current build, if fewer than two of its family are booted;
+2. a shut-down simulator with a current build;
 3. any other booted simulator (no boot, but the command builds);
-4. any other shut-down simulator, under the same cap (fresh boot and build: the fallback).
+4. any other shut-down simulator (fresh boot and build: the fallback).
 
-A named device may pass the cap, since the caller asked for it. A session plans its device
+A session plans its device
 before it takes a slot: when every matching simulator is held by another session, it waits
 without holding one, so it never keeps Android out of slot 1.
 

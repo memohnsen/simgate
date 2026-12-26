@@ -64,7 +64,7 @@ const firstFree =
 /** Runs `simulatorSlots` with a sleep that calls `onWait` on each poll and gives up after `maxPolls`. */
 const acquire = async (
   worktree: string,
-  { chooseDevice, onWait = () => {}, maxPolls = 5 }: { chooseDevice?: ChooseDevice; onWait?: (poll: number) => void; maxPolls?: number },
+  { chooseDevice, load = () => 0, onWait = () => {}, maxPolls = 5 }: { load?: () => number; chooseDevice?: ChooseDevice; onWait?: (poll: number) => void; maxPolls?: number },
 ) => {
   const reports: string[] = []
   let polls = 0
@@ -73,6 +73,8 @@ const acquire = async (
     basePath,
     basePort: 8081,
     label: 'Metro',
+    settleMs: 0,
+    capacity: () => ({ cpus: 8, load: load(), pressure: 1, availableMiB: 8192 }),
     chooseDevice,
     reportIntervalMs: 0,
     report: (message) => reports.push(message),
@@ -134,22 +136,20 @@ describe('simulatorSlots', () => {
     expect(session.simulatorSession).toEqual({ slot: 2, port: 8082, udid: UDID_B, deviceName: 'iPhone B' })
   })
 
-  test('a third session waits, naming both holders, and starts when a slot frees', async () => {
-    const first = holdSession('/work/first', 1, UDID_A)
+  test('a third session waits only for pressure and gets its own port', async () => {
+    holdSession('/work/first', 1, UDID_A)
     holdSession('/work/second', 2, UDID_B)
     const phoneC = iphone('CCCCCCCC-0000-4000-8000-000000000003', 'iPhone C')
-    const { paths, reports, polls } = await acquire('/work/third', {
+    let load = 150
+    const { session, reports, polls } = await acquire('/work/third', {
       chooseDevice: firstFree([phoneA, phoneB, phoneC]),
-      onWait: (poll) => {
-        if (poll !== 2) return
-        releaseLock(basePath, first)
-        releaseLock(deviceLockPath(basePath, UDID_A), first)
-      },
+      load: () => load,
+      onWait: () => { load = 1 },
     })
-    expect(polls).toBe(2)
-    expect(reports[0]).toContain('Waiting for Metro in /work/first on device')
-    expect(reports[0]).toContain('and /work/second on device')
-    expect(paths).toEqual([basePath, deviceLockPath(basePath, UDID_A)])
+    expect(polls).toBe(1)
+    expect(reports[0]).toContain('high CPU load')
+    expect(session.simulatorSession?.port).toBe(8083)
+    await expect(acquire('/work/third', {})).rejects.toThrow()
   })
 
   test('Android (no device) never takes slot 2, so it stays one at a time', async () => {

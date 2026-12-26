@@ -191,12 +191,12 @@ describe('planSessionDevice', () => {
     expect(plan(undefined, [a, b], none, new Set(['A']))).toEqual(picked(a, false, true))
   })
 
-  test('boots a device with a current build rather than build onto a booted one, under the cap', () => {
+  test('boots a device with a current build rather than build onto a booted one', () => {
     expect(plan(undefined, [b], none, new Set(['A']))).toEqual(picked(a, true, true))
   })
 
-  test('builds onto a booted device rather than boot a third iPhone for its build', () => {
-    expect(plan(undefined, [x, b], none, new Set(['A']))).toEqual(picked(b, false, false))
+  test('can reuse a current build on a third iPhone', () => {
+    expect(plan(undefined, [x, b], none, new Set(['A']))).toEqual(picked(a, true, true))
   })
 
   test('without current builds, reuses the most recently used booted iPhone, else boots one', () => {
@@ -216,8 +216,7 @@ describe('planSessionDevice', () => {
     expect(plan(undefined, [a, b], new Set(['A', 'B']))).toEqual({ kind: 'claimed', devices: [a, b] })
   })
 
-  test('boots a kept iPhone past the cap only when every booted one is held, or when named', () => {
-    // Two iPhones booted, the only kept one among them held: it boots past the cap rather than stall.
+  test('honors claims and named requests', () => {
     expect(plan(undefined, [x, a], new Set(['A']))).toEqual(picked(b, true, false))
     expect(plan(duo, [x, a])).toEqual(picked(b, true, false))
   })
